@@ -171,15 +171,15 @@ function rebalanceSurfaces(hintPane?: string): void {
  * Create a new pane for a subagent in the parent pi's window (never steals
  * focus). See the layout notes above. Returns the new pane id (e.g. `%12`).
  */
-export function createSurface(name: string): string {
+export function createSurface(name: string, cwd?: string): string {
   const root = process.env.TMUX_PANE;
-  if (!root) return createSurfaceSplit(name, "right");
+  if (!root) return createSurfaceSplit(name, "right", undefined, { cwd });
   requireTmux();
   const { panes } = listWindowPanes(root);
   const rootLeft = panes.find((pane) => pane.id === root)?.left ?? 0;
   const choice = chooseSubagentSplit(groupPanesIntoColumns(panes), rootLeft);
-  if (choice.direction === "down") return createSurfaceSplit(name, "down", choice.from);
-  return createSurfaceSplit(name, "right", root, { fullHeight: true });
+  if (choice.direction === "down") return createSurfaceSplit(name, "down", choice.from, { cwd });
+  return createSurfaceSplit(name, "right", root, { fullHeight: true, cwd });
 }
 
 /**
@@ -190,12 +190,13 @@ export function createSurfaceSplit(
   name: string,
   direction: "left" | "right" | "up" | "down",
   fromSurface?: string,
-  options?: { fullHeight?: boolean },
+  options?: { fullHeight?: boolean; cwd?: string },
 ): string {
   void name;
   requireTmux();
 
   const args = ["split-window", "-d"];
+  if (options?.cwd) args.push("-c", options.cwd);
   // -f: span the full window height, opening a new column at the edge.
   if (options?.fullHeight) args.push("-f");
   if (direction === "left" || direction === "right") {

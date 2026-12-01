@@ -19,6 +19,12 @@ In the parent Pi session, try:
 
 Look for `🦆 orchestrator: ON` in the footer. Orchestrator mode starts on in top-level sessions. Use `/orchestrate off` to hide the delegation tools, `/orchestrate on` to restore them, or `/orchestrate` to toggle. Pi remembers the setting for that session.
 
+## Pin a goal
+
+Run `/goal set <objective>` in the parent, then add each acceptance check with `/goal criterion <check>`. Use `/goal status` to review it, `/goal pause` or `/goal resume` to control when Pi includes it in prompts, and `/goal complete` to confirm completion yourself. Goal commands do not start an agent turn. Don't load a second extension that also registers `/goal`.
+
+The parent uses the goal to scope child work orders. Each child gets its own task and acceptance criteria, not permission to close the overall goal. If you use the companion Recap extension, the parent recap includes the pinned goal and child reports; child recaps stay local. A recap is a status snapshot, not an instruction to continue working.
+
 ## Work across repositories
 
 1. Give the orchestrator the repository paths and the dependency order. For a shared API or schema, start with the provider, then pass the exact contract it reports to the consumers.
@@ -34,13 +40,15 @@ Use `/orchestrate focus` to choose a child, or `/orchestrate focus <name>` to ju
 
 | Command or tool | Use |
 | --- | --- |
-| `subagent({ agent, task, name?, cwd?, model? })` | Launch a named profile asynchronously. Use `cwd` for the target directory and `model` to override the profile's model. |
+| `subagent({ agent, task, name?, cwd?, model?, intent?, worktree? })` | Launch a named profile asynchronously. Use `cwd` for the target directory and `model` to override the profile's model. |
 | `subagent_message({ name, message })` | Send follow-up work to an open child or resume a closed one under the same name. |
 | `subagents_list()` | Discover agent profiles available to this session. |
 | `ask_question({ question })` | In a child, ask the parent for a decision and keep the pane open. The parent answers with `subagent_message`. |
 | `/subagent <agent> <task>` | Ask the parent to delegate to a named profile from the editor. For a specific directory, give the parent the path and have it use `cwd`. |
 
-A second persistent spawn targeting an already open directory sends the task to the existing child. Directory matching resolves symlinks. If the first child is still launching, the duplicate spawn is rejected; wait for launch and send the follow-up by name.
+A second persistent spawn targeting an already open directory sends the task to the existing child. Directory matching resolves symlinks. To run independent tasks against the same repository, supply distinct `intent` labels and child names. If the requested checkout is occupied, Pi creates a branch and worktree under the main checkout’s `.worktrees/<name>` from committed `HEAD`. Pi uses Git’s local `info/exclude` to ignore `/.worktrees/` if it is not already ignored; it does not edit `.gitignore` or move older worktrees. Uncommitted changes stay in the original checkout. Worktrees and branches remain for review; Pi does not remove them. Set `worktree: true` to isolate the first child too, or pass an existing worktree as `cwd`. Pi and the pane start in that checkout, so `/diff-review` sees its changes. A Git checkout with a committed `HEAD` is required to create a worktree. If the first child is still launching, the duplicate spawn is rejected; wait for launch and send the follow-up by name.
+
+Before opening or reopening a pane, Pi shows a scrollable launch preview with the directory, worktree details where applicable, and the work order. Use ↑/↓ or Page Up/Page Down to scroll, `E` to edit the work order and return to the preview, Enter to approve, or Esc to cancel. Follow-ups to a pane that's already open don't need approval.
 
 Pi children read multiline work orders from a session inbox instead of receiving keystrokes. Persistent children take inbox work after the current turn ends. Orders queued together may share one turn and one report. Claude Code CLI profiles still receive keystrokes, so an open selector or partially typed prompt can interfere.
 

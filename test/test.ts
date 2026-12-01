@@ -1850,7 +1850,7 @@ describe("tool registration", () => {
     assert.match(result.content[0].text, /not a known agent/i);
   });
 
-  it("exposes a debloated schema: agent+task required, name/model/cwd optional, no override knobs", () => {
+  it("exposes a debloated schema: agent+task required, name/model/cwd/intent/worktree optional, no override knobs", () => {
     const { api, registeredTools } = createMockExtensionApi();
     (subagentsModule as any).default(api);
 
@@ -1860,8 +1860,8 @@ describe("tool registration", () => {
     const props = subagentTool.parameters.properties;
     assert.deepEqual(
       Object.keys(props).sort(),
-      ["agent", "cwd", "model", "name", "task"],
-      "only agent/task/name/model/cwd should remain",
+      ["agent", "cwd", "intent", "model", "name", "task", "worktree"],
+      "only agent/task/name/model/cwd/intent/worktree should remain",
     );
     assert.deepEqual(
       [...(subagentTool.parameters.required ?? [])].sort(),
@@ -2897,4 +2897,120 @@ describe("persistent child reporting (subagent-done.ts)", () => {
     const report = child.takeReport();
     assert.equal(report?.report, "Status: partial");
   });
+});
+
+describe("orchestrator workflow", () => {
+  it("creates an intent worktree from HEAD without touching dirty source files", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const { createIntentWorktree } = await import("../pi-extension/subagents/worktree.ts");
+    const dir = mkdtempSync(join(tmpdir(), "pi-intent-"));
+    const repo = join(dir, "source");
+    mkdirSync(repo);
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+    try {
+      git(repo, "init", "-q");
+      writeFileSync(join(repo, "source.txt"), "committed");
+      git(repo, "add", "source.txt");
+      git(repo, "-c", "user.name=Pi Test", "-c", "user.email=pi-test@example.invalid", "commit", "-qm", "fixture");
+      writeFileSync(join(repo, "source.txt"), "uncommitted");
+      const worktree = createIntentWorktree(repo, "second intent");
+      assert.equal(git(worktree.path, "branch", "--show-current"), worktree.branch);
+      assert.equal(readFileSync(join(worktree.path, "source.txt"), "utf8"), "committed");
+      assert.equal(readFileSync(join(repo, "source.txt"), "utf8"), "uncommitted");
+      const root = git(repo, "rev-parse", "--show-toplevel");
+      assert.ok(worktree.path.startsWith(join(root, ".worktrees") + "/"));
+      assert.equal(git(repo, "status", "--porcelain"), "M source.txt");
+      const sibling = createIntentWorktree(worktree.path, "sibling intent");
+      assert.ok(sibling.path.startsWith(join(root, ".worktrees") + "/"));
+      assert.ok(!sibling.path.startsWith(worktree.path + "/"));
+      assert.equal(readFileSync(join(repo, ".git", "info", "exclude"), "utf8").split("\n").filter((line) => line === "/.worktrees/").length, 1);
+      assert.equal(existsSync(join(repo, ".gitignore")), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("persists the goal without prompting the agent and requires confirmation to complete it", async () => {
+    const { api, registeredCommands, sentUserMessages } = createMockExtensionApi();
+    const entries: unknown[] = [];
+    api.appendEntry = (customType: string, data: unknown) => entries.push({ type: "custom", customType, data });
+    const { registerGoal } = await import("../pi-extension/subagents/goal.ts");
+    registerGoal(api);
+    const goal = registeredCommands.find(({ name }) => name === "goal");
+    let confirm = false;
+    const ctx = { hasUI: true, sessionManager: { getBranch: () => entries }, ui: { setStatus() {}, setWidget() {}, notify() {}, confirm: () => confirm } };
+    await goal.handler("set ship the contract", ctx);
+    await goal.handler("criterion provider and consumer tests pass", ctx);
+    await goal.handler("complete", ctx);
+    assert.equal(entries.length, 2);
+    confirm = true;
+    await goal.handler("complete", ctx);
+    assert.deepEqual(entries.at(-1), { type: "custom", customType: "pi-orchestrator-goal", data: { objective: "ship the contract", criteria: ["provider and consumer tests pass"], status: "complete" } });
+    assert.deepEqual(sentUserMessages, []);
+  });
+});
+
+it("extracts the scoped child goal from plain and markdown work orders", async () => {
+  const { workOrderGoal } = await import("../pi-extension/subagents/subagent-done.ts");
+  assert.equal(workOrderGoal("Intent: provider\n\nGoal: Verify the contract\nContext: scratch"), "Verify the contract");
+  assert.equal(workOrderGoal("**Goal:** Check the API\nScope: read only"), "Check the API");
+  assert.equal(workOrderGoal("No work order header"), "");
+});
+
+it("scrolls long launch previews and requires approval again after editing", async () => {
+  const { approvePane } = subagentsModule.__test__;
+  const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
+  const task = Array.from({ length: 60 }, (_, i) => `Line ${i + 1}`).join("\n");
+  let previews = 0;
+  const ctx = { hasUI: true, ui: {
+    custom: (factory: Function) => new Promise((done) => {
+      const component = factory({ terminal: { rows: 24 }, requestRender() {} }, theme, {}, done);
+      previews++;
+      const first = component.render(64);
+      assert.ok(first.length <= 18);
+      assert.ok(first.every((line: string) => visibleWidth(line) <= 64));
+      if (previews === 1) {
+        assert.doesNotMatch(first.join("\n"), /Line 60/);
+        component.handleInput("\x1b[6~");
+        assert.doesNotMatch(component.render(64).join("\n"), /^  Line 1$/m);
+        component.handleInput("\x1b[F");
+        assert.match(component.render(64).join("\n"), /Line 60/);
+        component.handleInput("e");
+      } else {
+        assert.match(first.join("\n"), /Edited work order/);
+        component.handleInput("\r");
+      }
+      component.dispose();
+    }),
+    editor: async (_title: string, initial: string) => {
+      assert.equal(initial, task);
+      return "Edited work order";
+    },
+  } } as Parameters<typeof approvePane>[0];
+  assert.equal(await approvePane(ctx, undefined, "Launch child", [], task), "Edited work order");
+  assert.equal(previews, 2);
+});
+
+it("serializes pane approval and refuses cancelled or headless launches", async () => {
+  const { approvePane } = subagentsModule.__test__;
+  let shown = 0;
+  let cancel!: () => void;
+  const ctx = { hasUI: true, ui: { custom(factory: Function) {
+    shown++;
+    return new Promise((done) => {
+      const component = factory({}, {}, {}, done);
+      cancel = () => { component.handleInput("\x1b"); component.dispose(); };
+    });
+  } } } as Parameters<typeof approvePane>[0];
+  const controller = new AbortController();
+  const first = approvePane(ctx, undefined, "first", [], "task");
+  const second = approvePane(ctx, controller.signal, "second", [], "task");
+  await Promise.resolve();
+  assert.equal(shown, 1);
+  controller.abort();
+  cancel();
+  assert.equal(await first, undefined);
+  assert.equal(await second, undefined);
+  assert.equal(await approvePane({ ...ctx, hasUI: false }, undefined, "headless", [], "task"), undefined);
+  assert.equal(shown, 1);
 });

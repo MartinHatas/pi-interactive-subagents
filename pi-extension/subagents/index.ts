@@ -1,3 +1,5 @@
+import { approvePane } from "./approval.ts";
+import { workOrderGoal } from "./subagent-done.ts";
 import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
 import { keyHint } from "@mariozechner/pi-coding-agent";
 import { Type, type Static } from "@sinclair/typebox";
@@ -15,6 +17,8 @@ import {
   appendFileSync,
   realpathSync,
 } from "node:fs";
+import { registerGoal } from "./goal.ts";
+import { createIntentWorktree } from "./worktree.ts";
 import { deliverReports } from "./reports.ts";
 import { homedir } from "node:os";
 import {
@@ -105,6 +109,8 @@ const SubagentParams = Type.Object({
       "fixed profile — its model, tool loadout, and system prompt. Must be one of the available agents.",
   }),
   task: Type.String({ description: "Task/prompt for the sub-agent" }),
+  intent: Type.Optional(Type.String({ minLength: 1, maxLength: 100, description: "Stable workstream label for repo children. Reuse the same intent for follow-ups. A distinct intent targeting an occupied checkout gets a fresh Git worktree from committed HEAD." })),
+  worktree: Type.Optional(Type.Boolean({ description: "Create a new Git worktree from committed HEAD before launching a persistent repo child, even when the checkout is free. For an existing worktree, pass its path as cwd instead." })),
   name: Type.Optional(
     Type.String({
       description:
@@ -653,6 +659,8 @@ interface RunningSubagent {
   persistent?: boolean;
   /** Resolved working directory the child runs in. */
   cwd?: string;
+  sourceCwd?: string;
+  intent?: string;
 }
 
 /** All currently running subagents, keyed by id. */
@@ -756,7 +764,7 @@ function renderSubagentWidgetLines(agents: RunningSubagent[], width: number): st
 
   for (const agent of agents) {
     const elapsed = formatElapsedMMSS(agent.startTime);
-    const location = agent.agent === "repo" ? agent.cwd ?? agent.agent : agent.agent;
+    const location = agent.agent === "repo" ? [agent.intent, agent.cwd].filter(Boolean).join(" · ") || agent.agent : agent.agent;
     const agentTag = location ? ` (${location})` : "";
     const snapshot = classifyStatus(agent.statusState, Date.now());
     const icon = widgetIcon(snapshot.kind);
@@ -978,6 +986,7 @@ function observeRunningSubagent(running: RunningSubagent, observedAt = Date.now(
  */
 const reservedNames = new Set<string>();
 const launchingDirectories = new Set<string>();
+const launchingIntents = new Set<string>();
 
 /**
  * Return `base`, or `base-2`, `base-3`, … so the result is unique within this
@@ -1177,6 +1186,7 @@ export const __test__ = {
   getToolExtensionPath,
   resolveRunningByName,
   canonicalDir,
+  approvePane,
   uniqueRunningName,
   reservedNames,
   steerSubagent,
@@ -1210,7 +1220,7 @@ function startWidgetRefresh() {
 async function launchSubagent(
   params: typeof SubagentParams.static,
   ctx: { sessionManager: { getSessionFile(): string | null; getSessionId(): string; getSessionDir(): string }; cwd: string },
-  options?: { surface?: string },
+  options?: { surface?: string; sourceCwd?: string },
 ): Promise<RunningSubagent> {
   const startTime = Date.now();
   const id = Math.random().toString(16).slice(2, 10);
@@ -1246,7 +1256,7 @@ async function launchSubagent(
   // Use pre-created surface (parallel mode) or create a new one.
   // For new surfaces, pause briefly so the shell is ready before sending the command.
   const surfacePreCreated = !!options?.surface;
-  const surface = options?.surface ?? createSurface(params.name);
+  const surface = options?.surface ?? createSurface(params.name, targetCwdForSession);
   if (!surfacePreCreated) {
     await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
   }
@@ -1282,9 +1292,10 @@ async function launchSubagent(
   const systemPromptMode = agentDefs?.systemPromptMode;
   const identityInSystemPrompt = systemPromptMode && identity;
   const roleBlock = identity && !identityInSystemPrompt ? `\n\n${identity}` : "";
+  const task = params.intent ? `Intent: ${params.intent}\n\n${params.task}` : params.task;
   const fullTask = inheritsConversationContext
-    ? params.task
-    : `${roleBlock}\n\n${modeHint}\n\n${params.task}\n\n${summaryInstruction}`;
+    ? task
+    : `${roleBlock}\n\n${modeHint}\n\n${task}\n\n${summaryInstruction}`;
   // ── Claude Code CLI path ──
   if (agentDefs?.cli === "claude") {
     const sentinelFile = `/tmp/pi-claude-${id}-done`;
@@ -1390,6 +1401,8 @@ async function launchSubagent(
     spawnable: agentDefs?.subagentAgents ?? null,
     autoExit: agentDefs?.autoExit ?? false,
     cwd: effectiveCwd ?? null,
+    sourceCwd: options?.sourceCwd,
+    intent: params.intent,
     agentDir: resolvedAgentDir,
   };
   writeSubagentLoadout(subagentSessionFile, loadout);
@@ -1409,6 +1422,8 @@ async function launchSubagent(
     envParts.push(`PI_SUBAGENT_ALLOWED=${shellEscape(agentDefs.subagentAgents.join(","))}`);
   }
   envParts.push(`PI_SUBAGENT_NAME=${shellEscape(params.name)}`);
+  const scopedGoal = params.agent === "repo" ? workOrderGoal(params.task) : "";
+  if (scopedGoal) envParts.push(`PI_SUBAGENT_GOAL=${shellEscape(scopedGoal)}`);
   if (params.agent) {
     envParts.push(`PI_SUBAGENT_AGENT=${shellEscape(params.agent)}`);
   }
@@ -1487,6 +1502,8 @@ async function launchSubagent(
     interactive: effectiveInteractive,
     persistent: !agentDefs?.autoExit,
     cwd: targetCwdForSession,
+    sourceCwd: options?.sourceCwd,
+    intent: params.intent,
     statusState: createStatusState({
       source: "pi",
       startTimeMs: startTime,
@@ -1572,22 +1589,22 @@ function deliverPendingQuestion(running: RunningSubagent): void {
 function deliverPendingReport(running: RunningSubagent): void {
   if (!latestPi) return;
   deliverReports(running.sessionFile, (payload) => {
-    const { name, agent, cwd } = running;
+    const { name, agent, cwd, intent } = running;
     const aborted = payload.aborted;
     latestPi!.sendMessage({
       customType: "subagent_report",
-      content: `Sub-agent "${name}"${cwd ? ` [${cwd}]` : ""} reports${aborted ? " (aborted)" : ""}:\n\n${payload.report}`,
+      content: `Sub-agent "${name}"${intent ? ` (${intent})` : ""}${cwd ? ` [${cwd}]` : ""} reports${aborted ? " (aborted)" : ""}:\n\n${payload.report}`,
       display: true,
-      details: { name, agent, cwd, aborted },
+      details: { name, agent, cwd, intent, aborted },
     }, { triggerTurn: true, deliverAs: "steer" });
   });
 }
 
 function labelChild(running: RunningSubagent, owner: string): void {
-  const { id, name, agent, startTime, cwd, sessionFile, activityFile, persistent } = running;
+  const { id, name, agent, startTime, cwd, sourceCwd, intent, sessionFile, activityFile, persistent } = running;
   try {
-    const label = agent === "repo" && cwd ? `${name} (${cwd})` : name;
-    markChildPane(running.surface, persistent ? JSON.stringify({ owner, id, name, agent, startTime, cwd, sessionFile, activityFile }) : "", label);
+    const label = agent === "repo" && cwd ? `${name}${intent ? ` · ${intent}` : ""} (${cwd})` : name;
+    markChildPane(running.surface, persistent ? JSON.stringify({ owner, id, name, agent, startTime, cwd, sourceCwd, intent, sessionFile, activityFile }) : "", label);
   } catch {
     latestCtx?.ui.notify(`Could not label or persist pane ${running.surface}`, "warning");
   }
@@ -1723,6 +1740,7 @@ async function watchSubagent(
 
 export default function subagentsExtension(pi: ExtensionAPI) {
   latestPi = pi;
+  registerGoal(pi);
 
   const isOrchestrating = () => pi.getActiveTools().includes("subagent");
   const setOrchestrating = (on: boolean, ctx?: { hasUI?: boolean; ui: { setStatus: Function } }) => {
@@ -1828,7 +1846,9 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         "After spawning, either end your turn immediately, or work on other independent tasks (including spawning more subagents in parallel). The harness will wake you with the result when it is ready.",
       parameters: SubagentParams,
       promptGuidelines: [
-        "Multi-repo work: spawn one `repo` agent per directory (cwd = absolute repo path, name = repo directory name). Never give two children the same directory.",
+        "When independent or cross-repo work would benefit from delegation, propose named children and their scope before starting. The launch tool asks for confirmation; if declined, do not retry without the user asking.",
+        "Use a `repo` agent with an absolute cwd. For independent tasks in the same repo, give each a distinct intent and name; the orchestrator isolates conflicting checkouts in a worktree. Use subagent_message for follow-ups.",
+        "If work must happen in a separate checkout, pass worktree: true before launching, or use the existing worktree as cwd. Do not ask a child to create or switch to a different worktree from inside Pi; review commands use the session directory.",
         "Send each `repo` child a work order with sections: Goal, Context (why + which other services are involved), Contract (exact API/schema/event shapes shared with other repos), Scope (files/areas to change), Out of scope, Acceptance (how to verify, which tests to run).",
         "Order work by dependency: change the provider side of a contract first, then pass its reported contract changes verbatim into the consumers' work orders.",
         "`repo` children stay open after reporting; the user reviews and steers them directly. Send follow-up work with subagent_message to the same name. Never ask a child to exit.",
@@ -1892,27 +1912,27 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           };
         }
 
-        // Persistent agents own their directory: a second spawn for the same cwd
-        // becomes a work order to the child already running there.
         const spawnDefs = loadAgentDefaults(params.agent);
         const cwd = spawnDefs && !spawnDefs.autoExit && spawnDefs.cli !== "claude"
           ? canonicalDir(resolveSubagentPaths(params, spawnDefs).effectiveCwd ?? ctx.cwd) : undefined;
-        if (cwd) {
-          if (launchingDirectories.has(cwd)) {
-            return { content: [{ type: "text", text: `A child is already launching in ${cwd}. Send follow-up work to that child after launch.` }], details: { error: "directory launch in progress" } };
-          }
-          const existing = [...runningSubagents.values()].find(
-            (r) => r.persistent && r.cwd && canonicalDir(r.cwd) === cwd,
-          );
-          if (existing) {
-            const steered = handleSubagentSteer({ name: existing.name, message: params.task });
-            const note = `A persistent subagent "${existing.name}" already runs in ${cwd}; the task was sent to it instead of spawning a new one. `;
-            return {
-              ...steered,
-              content: [{ type: "text" as const, text: note + steered.content[0].text }],
-            };
-          }
+        params.intent = params.intent?.trim();
+        if ((params.intent || params.worktree) && (params.agent !== "repo" || !cwd)) {
+          return { content: [{ type: "text", text: "Intent and worktree options require a persistent repo profile." }], details: { error: "invalid intent profile" } };
         }
+        const children = [...runningSubagents.values()].filter((r) => r.persistent);
+        const occupied = cwd && children.find((r) => r.cwd && canonicalDir(r.cwd) === cwd);
+        const existing = params.intent && cwd
+          ? children.find((r) => r.intent === params.intent && (r.sourceCwd === cwd || (r.cwd && canonicalDir(r.cwd) === cwd)))
+          : occupied;
+        if (existing && !params.worktree) return handleSubagentSteer({ name: existing.name, message: params.task });
+        if (existing && params.intent) {
+          return { content: [{ type: "text", text: `Intent already runs as ${existing.name}. Use a distinct intent for a new worktree or message the existing child.` }], details: { error: "intent already running" } };
+        }
+        const intentKey = cwd && params.intent ? JSON.stringify([cwd, params.intent]) : undefined;
+        if ((intentKey && launchingIntents.has(intentKey)) || (cwd && !params.intent && !params.worktree && launchingDirectories.has(cwd))) {
+          return { content: [{ type: "text", text: `A matching child is already launching in ${cwd}. Send a follow-up after launch.` }], details: { error: "directory launch in progress" } };
+        }
+        const isolate = Boolean(params.worktree || (cwd && params.intent && (occupied || launchingDirectories.has(cwd))));
 
         // Validate prerequisites (need mux + a session file to derive the
         // artifact dir that hosts this session's name registry).
@@ -1964,13 +1984,33 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         // Launch the subagent (creates pane, sends command). Release the name
         // reservation once it registers in runningSubagents (or launch fails) —
         // from then on uniqueRunningName tracks it via the running map.
-        if (cwd) launchingDirectories.add(cwd);
+        let launchCwd = cwd;
+        if (intentKey) launchingIntents.add(intentKey);
+        if (cwd && !isolate) launchingDirectories.add(cwd);
         let running;
+        let worktree: ReturnType<typeof createIntentWorktree> | undefined;
         try {
-          running = await launchSubagent(params, ctx);
+          const approvedTask = await approvePane(ctx, _signal, `Launch ${params.name}`, [
+            `Profile: ${params.agent}`,
+            `Directory: ${cwd ?? resolveSubagentPaths(params, spawnDefs).effectiveCwd ?? ctx.cwd}`,
+            ...(params.intent ? [`Intent: ${params.intent}`] : []),
+            ...(isolate ? ["Creates a branch and Git worktree under the main checkout’s .worktrees/ from committed HEAD."] : []),
+          ], params.task);
+          if (approvedTask === undefined) {
+            return { content: [{ type: "text", text: "Child launch not approved. No pane or worktree created." }], details: { error: "approval required" } };
+          }
+          params.task = approvedTask;
+          if (isolate && cwd) {
+            worktree = createIntentWorktree(cwd, params.name);
+            params.cwd = worktree.cwd;
+            launchCwd = canonicalDir(worktree.cwd);
+          }
+          if (launchCwd) launchingDirectories.add(launchCwd);
+          running = await launchSubagent(params, ctx, { sourceCwd: cwd });
           labelChild(running, ctx.sessionManager.getSessionId());
         } finally {
-          if (cwd) launchingDirectories.delete(cwd);
+          if (launchCwd && (!isolate || worktree)) launchingDirectories.delete(launchCwd);
+          if (intentKey) launchingIntents.delete(intentKey);
           if (reservedName) reservedNames.delete(reservedName);
         }
 
@@ -2042,6 +2082,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
               type: "text",
               text:
                 `Sub-agent "${params.name}" launched and is now running in the background. ` +
+                (worktree ? `Isolated worktree: ${worktree.path}; branch: ${worktree.branch} (committed HEAD only). ` : "") +
                 `Do NOT generate or assume any results — you have no idea what the sub-agent will do or produce. ` +
                 `The results will be delivered to you automatically as a steer message when the sub-agent finishes. ` +
                 `Until then, move on to other work or tell the user you're waiting.`,
@@ -2269,7 +2310,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         }
 
         // ── Resume a finished session by name ──
-        const message = params.message;
+        let message = params.message;
         const name = requestedName; // identity preservation: the resumed run reclaims its name
         const startTime = Date.now();
         const id = Math.random().toString(16).slice(2, 10);
@@ -2339,7 +2380,14 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         }
         let surface: string;
         try {
-          surface = createSurface(name);
+          const approvedTask = await approvePane(ctx, _signal, `Reopen ${name}`, [
+            `Directory: ${loadout.cwd ?? ctx.cwd}`,
+          ], message);
+          if (approvedTask === undefined) {
+            return { content: [{ type: "text", text: "Child reopen not approved. No pane created." }], details: { error: "approval required" } };
+          }
+          message = approvedTask;
+          surface = createSurface(name, loadout.cwd ?? ctx.cwd);
           await new Promise<void>((resolve) => setTimeout(resolve, getShellReadyDelayMs()));
         } finally {
           if (resumeCwd) launchingDirectories.delete(resumeCwd);
@@ -2441,6 +2489,8 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           interactive,
           persistent: !autoExit,
           cwd: resumeCwd ?? loadout.cwd ?? undefined,
+          sourceCwd: loadout.sourceCwd,
+          intent: loadout.intent,
           statusState: createStatusState({
             source: "pi",
             startTimeMs: startTime,

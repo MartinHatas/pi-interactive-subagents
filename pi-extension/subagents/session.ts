@@ -112,6 +112,8 @@ export interface SubagentLoadout {
   autoExit: boolean;
   /** Working directory the subagent ran in, or null. */
   cwd: string | null;
+  sourceCwd?: string;
+  intent?: string;
   /** PI_CODING_AGENT_DIR the subagent resolved config/extensions from, or null. */
   agentDir: string | null;
 }

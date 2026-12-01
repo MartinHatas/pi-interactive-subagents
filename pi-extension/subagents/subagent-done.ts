@@ -13,7 +13,7 @@
  * replies with subagent_message — which lands as the subagent's next turn.
  */
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
-import { Box, Text } from "@mariozechner/pi-tui";
+import { Box, Text, truncateToWidth } from "@mariozechner/pi-tui";
 import { Type } from "@sinclair/typebox";
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { queueReport } from "./reports.ts";
@@ -175,12 +175,28 @@ export function lastAssistantText(messages: any[] | undefined): string {
   return "";
 }
 
+/** Read the scoped objective from a work order, not the parent's overall goal. */
+export function workOrderGoal(text: string): string {
+  const match = text.match(/^[ \t]*(?:#{1,6}[ \t]+)?(?:\*\*)?Goal(?::(?:\*\*)?|\*\*:)[ \t]*([^\r\n]+)/im);
+  return (match?.[1] ?? "").replace(/[\x00-\x1f\x7f-\x9f]/g, " ").trim().slice(0, 240);
+}
+
 export default function (pi: ExtensionAPI) {
   let toolNames: string[] = [];
   let denied: string[] = [];
   let expanded = false;
 
   // Read subagent identity from env vars (set by parent orchestrator)
+  let goalState: "ready" | "working" | "question" | "reported" | "interrupted" | "failed" = "ready";
+  const goalBadges = {
+    ready: { label: "○ READY", color: "dim" },
+    working: { label: "◉ WORKING", color: "accent" },
+    question: { label: "? WAITING FOR ANSWER", color: "warning" },
+    reported: { label: "◆ REPORTED · REVIEW", color: "accent" },
+    interrupted: { label: "Ⅱ INTERRUPTED", color: "warning" },
+    failed: { label: "! FAILED", color: "error" },
+  } as const;
+  let scopedGoal = process.env.PI_SUBAGENT_GOAL ?? "";
   const subagentName = process.env.PI_SUBAGENT_NAME ?? "";
   const subagentAgent = process.env.PI_SUBAGENT_AGENT ?? "";
   const deniedToolsValue = process.env.PI_DENY_TOOLS;
@@ -194,6 +210,16 @@ export default function (pi: ExtensionAPI) {
     ctx.ui.setWidget(
       "subagent-tools",
       (_tui: any, theme: any) => {
+        if (scopedGoal && !expanded) {
+          return {
+            invalidate() {},
+            render(width: number) {
+              const badge = goalBadges[goalState];
+              const line = theme.bold(theme.fg(badge.color, badge.label)) + `  Goal: ${scopedGoal}`;
+              return width > 0 ? [truncateToWidth(line, width, "…")] : [];
+            },
+          };
+        }
         const box = new Box(1, 0, (text: string) => theme.bg("toolSuccessBg", text));
 
         const label = subagentAgent || subagentName;
@@ -235,6 +261,10 @@ export default function (pi: ExtensionAPI) {
           box.addChild(content);
         }
 
+        if (scopedGoal) {
+          const badge = goalBadges[goalState];
+          box.addChild(new Text(theme.bold(theme.fg(badge.color, badge.label)) + `  Goal: ${scopedGoal}`, 0, 0));
+        }
         return box;
       },
       { placement: "aboveEditor" },
@@ -270,6 +300,13 @@ export default function (pi: ExtensionAPI) {
     toolNames = tools.map((t) => t.name).sort();
     denied = parseDeniedTools(deniedToolsValue);
 
+    if (!scopedGoal && subagentAgent === "repo") {
+      const first = ctx.sessionManager?.getBranch?.().find((entry) => entry.type === "message" && entry.message.role === "user");
+      if (first?.type === "message" && first.message.role === "user") {
+        const content = first.message.content;
+        scopedGoal = workOrderGoal(typeof content === "string" ? content : content.filter((part) => part.type === "text").map((part) => part.text).join("\n"));
+      }
+    }
     renderWidget(ctx, null);
     const badge = paneBadge(process.env.TMUX_PANE ?? "");
     if (badge && subagentName && ctx.hasUI) ctx.ui.setStatus("repo-child", `${badge.ansi}${badge.label} ${subagentName}\x1b[0m`);
@@ -322,7 +359,11 @@ export default function (pi: ExtensionAPI) {
     recorder.beforeAgentStart();
   });
 
-  pi.on("agent_start", () => {
+  pi.on("agent_start", (_event, ctx) => {
+    if (scopedGoal) {
+      goalState = "working";
+      if (ctx.hasUI) renderWidget(ctx, null);
+    }
     inboxStartingAt = 0;
     agentStarted = true;
     agentRunning = true;
@@ -340,15 +381,23 @@ export default function (pi: ExtensionAPI) {
     // Report to the orchestrator without exiting. Skip while an ask_question is
     // pending (the question already went up; the reply re-arms the report).
     const reportFile = process.env.PI_SUBAGENT_SESSION;
+    if (scopedGoal) {
+      if (awaitingAnswer) goalState = "question";
+      else if (!shouldAutoExitOnAgentEnd(false, messages)) goalState = "interrupted";
+      else if (findLatestAssistantError(messages)) goalState = "failed";
+      else goalState = "ready";
+    }
     if (!autoExit && reportPending && !awaitingAnswer && reportFile) {
       reportPending = false;
       const aborted = !shouldAutoExitOnAgentEnd(false, messages);
       try {
         queueReport(reportFile, { aborted, report: lastAssistantText(messages) || "(no assistant text)" });
+        if (scopedGoal && goalState === "ready") goalState = "reported";
       } catch {
         // Best effort — the human can still relay the result manually.
       }
     }
+    if (scopedGoal && ctx.hasUI) renderWidget(ctx, null);
     // Never shut down while this session still has work in flight:
     //  - awaitingAnswer: an ask_question is pending the orchestrator's reply.
     //  - runningChildrenCount(): this subagent spawned its own children and is
